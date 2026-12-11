@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import time
+from urllib.parse import quote
 
 import httpx
 import websockets
@@ -31,6 +32,11 @@ STREAMS_PER_CONN = int(os.environ.get("STREAMS_PER_CONN", "100"))
 FOLLOWUPS = sorted({int(x) for x in os.environ.get("FOLLOWUPS", "15,60").split(",") if x.strip()})  # minutos
 COST = float(os.environ.get("COST_PCT", "0.2")) / 100     # comisiones + slippage ida y vuelta (%)
 
+# BingX: solo avisar de pares que existan como perpetuo USDT en BingX (así puedes abrir long o short allí)
+ONLY_BINGX = os.environ.get("ONLY_BINGX", "1") == "1"
+BINGX_CONTRACTS = "https://open-api.bingx.com/openApi/swap/v2/quote/contracts"   # público, sin API key
+BINGX_URL = os.environ.get("BINGX_URL", "https://bingx.com/en/perpetual/{base}-USDT/")
+
 BINANCE_REST = "https://api.binance.com/api/v3/exchangeInfo"
 BINANCE_HOSTS = ["https://api.binance.com", "https://data-api.binance.vision"]
 BINANCE_WS = "wss://stream.binance.com:9443/stream?streams="
@@ -40,6 +46,7 @@ log = logging.getLogger("bot")
 
 SEND_LOCK = None                         # se crea en main() (un solo envío a Telegram a la vez)
 STATS = {h: [] for h in FOLLOWUPS}       # retornos de cada seguimiento, para el acumulado
+BINGX_BASES = None                       # activos con perpetuo USDT en BingX (None = no se pudo leer)
 BG_TASKS = set()                         # evita que Python descarte las tareas en segundo plano
 
 
@@ -65,6 +72,35 @@ async def fetch_symbols(client):
             log.warning("No pude leer exchangeInfo (%s), reintento %d", e, attempt + 1)
             await asyncio.sleep(10 * (attempt + 1))
     raise RuntimeError("No se pudo obtener la lista de pares de Binance")
+
+
+async def fetch_bingx_bases(client):
+    """Activos con perpetuo USDT en BingX (endpoint público). Devuelve un set, o None si falla."""
+    for attempt in range(3):
+        try:
+            r = await client.get(BINGX_CONTRACTS, params={"timestamp": int(time.time() * 1000)}, timeout=20)
+            r.raise_for_status()
+            bases = set()
+            for c in r.json().get("data") or []:
+                sym = c.get("symbol", "")             # BingX usa guion: BARD-USDT
+                if sym.endswith("-USDT") and str(c.get("status", 1)) not in ("0", "25"):
+                    bases.add(sym[: -len("-USDT")])
+            if bases:
+                return bases
+            log.warning("BingX devolvió una lista vacía")
+        except Exception as e:
+            log.warning("No pude leer los contratos de BingX (%s), reintento %d", e, attempt + 1)
+        await asyncio.sleep(5 * (attempt + 1))
+    return None
+
+
+def bingx_line(base):
+    """Línea para la alerta: enlace a BingX si existe el perpetuo, o aviso si no."""
+    if not BINGX_BASES:
+        return ""
+    if base in BINGX_BASES:
+        return "BingX: " + BINGX_URL.format(base=quote(base)) + "\n"
+    return "BingX: sin perpetuo para este par (no podrías abrir short ahí)\n"
 
 
 async def notify(client, text):
@@ -204,6 +240,7 @@ async def watch_group(group, client, vols, last):
                             f"Subida de la vela: {move * 100:.2f}%\n"
                             f"Volumen en {QUOTE}: {qv:,.0f}\n"
                             f"Precio: {entry:.8g}\n"
+                            f"{bingx_line(base)}"
                             f"https://www.binance.com/en/trade/{base}_{QUOTE}\n\n"
                             f"Solo es una alerta. Revisa el gráfico tú mismo.",
                         )
@@ -214,15 +251,27 @@ async def watch_group(group, client, vols, last):
 
 
 async def main():
-    global SEND_LOCK
+    global SEND_LOCK, BINGX_BASES
     SEND_LOCK = asyncio.Lock()
     async with httpx.AsyncClient() as client:
         symbols = await fetch_symbols(client)
+        bingx_msg = ""
+        if QUOTE == "USDT":
+            BINGX_BASES = await fetch_bingx_bases(client)
+            if BINGX_BASES is None:
+                log.warning("Sin lista de BingX: escaneo todos los pares y sin enlace a BingX")
+                bingx_msg = " (No pude leer la lista de BingX: escaneo todos los pares.)"
+            elif ONLY_BINGX:
+                total = len(symbols)
+                fuera = [s for s in symbols if s[: -len(QUOTE)] not in BINGX_BASES]
+                symbols = [s for s in symbols if s[: -len(QUOTE)] in BINGX_BASES]
+                log.info("Sin perpetuo en BingX (excluidos): %s", ", ".join(fuera))
+                bingx_msg = f" Solo pares con perpetuo USDT en BingX: {len(symbols)} de {total}."
         log.info("Escaneando %d pares %s", len(symbols), QUOTE)
         seg = " y ".join(f"{h}m" for h in FOLLOWUPS)
         await notify(
             client,
-            f"Bot iniciado: escaneando {len(symbols)} pares {QUOTE} en {INTERVAL}. Seguimiento a {seg}.",
+            f"Bot iniciado: escaneando {len(symbols)} pares {QUOTE} en {INTERVAL}.{bingx_msg} Seguimiento a {seg}.",
         )
         groups = [symbols[i:i + STREAMS_PER_CONN] for i in range(0, len(symbols), STREAMS_PER_CONN)]
         vols, last = {}, {}
