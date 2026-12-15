@@ -1,52 +1,63 @@
 """
-Escáner personal de volumen en Binance (spot) con alertas a tu Telegram.
+Escáner personal de volumen en BingX (futuros perpetuos USDT) con alertas a tu Telegram.
 NO ejecuta órdenes. Solo te avisa para que decidas tú manualmente.
 
-Además, a los 15 y 60 min de cada alerta te manda un seguimiento: qué hizo el precio
-y si un long o un short habría ganado (descontando comisiones/slippage), con un
-acumulado para que veas qué lado gana más en conjunto.
+Todos los datos vienen de BingX (el exchange donde operas):
+  - WebSocket público de futuros: velas de 1 minuto en tiempo real (push, sin polling).
+  - REST público: lista de contratos y precarga de volumen al arrancar.
+
+Aviso temprano (INTRABAR=1, por defecto): la alerta salta DENTRO de la vela en cuanto el
+volumen y la subida ya cumplen las condiciones, sin esperar a que cierre el minuto.
+
+A los 15 y 60 min de cada alerta te manda un seguimiento: qué hizo el precio y si un long
+o un short habría ganado (descontando comisiones/slippage), con un acumulado.
 """
 import asyncio
-import collections
+import gzip
 import json
 import logging
 import os
 import time
-from urllib.parse import quote
+import uuid
+import zlib
 
 import httpx
 import websockets
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-QUOTE = os.environ.get("QUOTE_ASSET", "USDT")
-INTERVAL = os.environ.get("INTERVAL", "1m")
-WINDOW = int(os.environ.get("WINDOW", "20"))              # velas de referencia
+TELEGRAM_API = os.environ.get("TELEGRAM_API", "https://api.telegram.org")
+QUOTE = "USDT"
+INTERVAL = "1m"                                           # la lógica trabaja en minutos
+WINDOW = int(os.environ.get("WINDOW", "20"))              # minutos de referencia para el promedio
 VOL_RATIO = float(os.environ.get("VOL_RATIO", "3"))       # volumen vs. promedio
 MIN_MOVE = float(os.environ.get("MIN_MOVE", "0.02"))      # subida mínima de la vela
 MIN_QUOTE_VOL = float(os.environ.get("MIN_QUOTE_VOL", "50000"))  # volumen mínimo en USDT
 COOLDOWN = int(os.environ.get("COOLDOWN", "900"))         # segundos entre alertas por par
 STREAMS_PER_CONN = int(os.environ.get("STREAMS_PER_CONN", "100"))
+INTRABAR = os.environ.get("INTRABAR", "1") == "1"         # 1 = avisar dentro de la vela; 0 = al cerrar
 
 # Seguimiento posterior a cada alerta
-FOLLOWUPS = sorted({int(x) for x in os.environ.get("FOLLOWUPS", "15,60").split(",") if x.strip()})  # minutos
+FOLLOWUPS = sorted({float(x) for x in os.environ.get("FOLLOWUPS", "15,60").split(",") if x.strip()})  # minutos
 COST = float(os.environ.get("COST_PCT", "0.2")) / 100     # comisiones + slippage ida y vuelta (%)
 
-# BingX: solo avisar de pares que existan como perpetuo USDT en BingX (así puedes abrir long o short allí)
-ONLY_BINGX = os.environ.get("ONLY_BINGX", "1") == "1"
-BINGX_CONTRACTS = "https://open-api.bingx.com/openApi/swap/v2/quote/contracts"   # público, sin API key
+BINGX_REST = os.environ.get("BINGX_REST", "https://open-api.bingx.com")
+BINGX_WS = os.environ.get("BINGX_WS", "wss://open-api-swap.bingx.com/swap-market")
 BINGX_URL = os.environ.get("BINGX_URL", "https://bingx.com/en/perpetual/{base}-USDT/")
-
-BINANCE_REST = "https://api.binance.com/api/v3/exchangeInfo"
-BINANCE_HOSTS = ["https://api.binance.com", "https://data-api.binance.vision"]
-BINANCE_WS = "wss://stream.binance.com:9443/stream?streams="
+REST_MIN_INTERVAL = float(os.environ.get("REST_MIN_INTERVAL", "0.12"))  # s entre peticiones REST (límite BingX)
+STALE_SECONDS = 120                                       # sin datos WS de un par = precio dudoso
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
 
-SEND_LOCK = None                         # se crea en main() (un solo envío a Telegram a la vez)
+SEND_LOCK = None                         # se crean en main()
+REST_LOCK = None
+_rest_next = 0.0
 STATS = {h: [] for h in FOLLOWUPS}       # retornos de cada seguimiento, para el acumulado
-BINGX_BASES = None                       # activos con perpetuo USDT en BingX (None = no se pudo leer)
+NET = {"msgs": 0, "last_msg": 0.0, "bad": 0}   # salud de la conexión
+STATE = {}                               # símbolo -> Sym
+LAST = {}                                # símbolo -> instante de la última alerta
+SUBSCRIBED = set()                       # símbolos ya vigilados
 BG_TASKS = set()                         # evita que Python descarte las tareas en segundo plano
 
 
@@ -56,59 +67,200 @@ def spawn(coro):
     task.add_done_callback(BG_TASKS.discard)
 
 
+# ---------------------------------------------------------------- estado por símbolo
+class Sym:
+    """Velas de 1m de un perpetuo. `vols` guarda el volumen en USDT de las velas CERRADAS por
+    minuto (clave = inicio de la vela, ms); un minuto sin dato cuenta como 0, así el promedio
+    siempre son los últimos WINDOW minutos reales."""
+    __slots__ = ("vols", "cur_t", "o", "h", "l", "c", "v", "avg_t", "avg",
+                 "first_t", "warm", "trackers", "last_msg")
+
+    def __init__(self):
+        self.vols = {}
+        self.cur_t = None
+        self.o = self.h = self.l = self.c = self.v = 0.0
+        self.avg_t = None
+        self.avg = 0.0
+        self.first_t = None
+        self.warm = False        # ¿precargado con REST?
+        self.trackers = []       # seguimientos abiertos (precio máx/mín desde la alerta)
+        self.last_msg = 0.0
+
+
+def qvol(v, h, l, c):
+    """Volumen en USDT aproximado: BingX da el volumen en monedas; se multiplica por el precio típico."""
+    return v * (h + l + c) / 3
+
+
+def avg_volume(st, t):
+    if st.avg_t != t:
+        st.avg = sum(st.vols.get(t - i * 60_000, 0.0) for i in range(1, WINDOW + 1)) / WINDOW
+        st.avg_t = t
+    return st.avg
+
+
+def is_ready(st, t):
+    # listo si se precargó con REST, o si ya se observaron WINDOW minutos completos en directo
+    return st.warm or (st.first_t is not None and t - st.first_t >= WINDOW * 60_000)
+
+
+def check_signal(sym, st, t, o, c, qv, now):
+    """Devuelve (ratio, move, qv) si la vela cumple las condiciones (baratas primero)."""
+    if o <= 0 or qv < MIN_QUOTE_VOL:
+        return None
+    move = (c - o) / o
+    if move < MIN_MOVE or now - LAST.get(sym, 0) <= COOLDOWN:
+        return None
+    if not is_ready(st, t):
+        return None
+    avg = avg_volume(st, t)
+    if avg <= 0:
+        return None
+    ratio = qv / avg
+    if ratio < VOL_RATIO:
+        return None
+    LAST[sym] = now
+    return ratio, move, qv
+
+
+def process(sym, k, now):
+    """Procesa una actualización de vela del WebSocket. Devuelve un dict si hay que alertar."""
+    try:
+        t = int(k["T"])                       # en futuros BingX, T = inicio de la vela
+        o, h, l, c, v = (float(k[x]) for x in ("o", "h", "l", "c", "v"))
+    except (KeyError, TypeError, ValueError):
+        NET["bad"] += 1
+        if NET["bad"] <= 3:
+            log.warning("Vela con formato inesperado en %s: %.200s", sym, k)
+        return None
+    if o <= 0 or c <= 0:
+        return None
+
+    st = STATE.get(sym)
+    if st is None:
+        st = STATE[sym] = Sym()
+    st.last_msg = now
+    NET["msgs"] += 1
+    NET["last_msg"] = now
+
+    result = None
+    closed = None
+    if st.cur_t is None:
+        st.first_t = t
+    elif t < st.cur_t:
+        return None                           # mensaje atrasado
+    elif t > st.cur_t:                        # la vela anterior acaba de cerrar
+        closed = (st.cur_t, st.o, st.c, qvol(st.v, st.h, st.l, st.c))
+        st.vols[st.cur_t] = closed[3]
+        old = t - (WINDOW + 5) * 60_000
+        for key in [x for x in st.vols if x < old]:
+            del st.vols[key]
+
+    for tr in st.trackers:                    # máx/mín desde la alerta
+        newer = t > tr["t0"]
+        tr["hi"] = max(tr["hi"], c, h if newer else c)
+        tr["lo"] = min(tr["lo"], c, l if newer else c)
+
+    st.cur_t, st.o, st.h, st.l, st.c, st.v = t, o, h, l, c, v
+
+    if INTRABAR:
+        res = check_signal(sym, st, t, o, c, qvol(v, h, l, c), now)
+    elif closed:
+        res = check_signal(sym, st, closed[0], closed[1], closed[2], closed[3], now)
+    else:
+        res = None
+    if res:
+        result = {"ratio": res[0], "move": res[1], "qv": res[2], "entry": c, "t0": t, "ts": now}
+    return result
+
+
+# ---------------------------------------------------------------- BingX REST
+async def rate_limit():
+    global _rest_next
+    async with REST_LOCK:
+        wait = _rest_next - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _rest_next = time.monotonic() + REST_MIN_INTERVAL
+
+
 async def fetch_symbols(client):
+    """Perpetuos USDT activos en BingX (endpoint público)."""
     for attempt in range(5):
         try:
-            r = await client.get(BINANCE_REST, timeout=20)
+            r = await client.get(
+                f"{BINGX_REST}/openApi/swap/v2/quote/contracts",
+                params={"timestamp": int(time.time() * 1000)}, timeout=20,
+            )
             r.raise_for_status()
-            return [
-                s["symbol"]
-                for s in r.json()["symbols"]
-                if s["status"] == "TRADING"
-                and s["quoteAsset"] == QUOTE
-                and s.get("isSpotTradingAllowed")
-            ]
-        except Exception as e:
-            log.warning("No pude leer exchangeInfo (%s), reintento %d", e, attempt + 1)
-            await asyncio.sleep(10 * (attempt + 1))
-    raise RuntimeError("No se pudo obtener la lista de pares de Binance")
-
-
-async def fetch_bingx_bases(client):
-    """Activos con perpetuo USDT en BingX (endpoint público). Devuelve un set, o None si falla."""
-    for attempt in range(3):
-        try:
-            r = await client.get(BINGX_CONTRACTS, params={"timestamp": int(time.time() * 1000)}, timeout=20)
-            r.raise_for_status()
-            bases = set()
-            for c in r.json().get("data") or []:
-                sym = c.get("symbol", "")             # BingX usa guion: BARD-USDT
-                if sym.endswith("-USDT") and str(c.get("status", 1)) not in ("0", "25"):
-                    bases.add(sym[: -len("-USDT")])
-            if bases:
-                return bases
-            log.warning("BingX devolvió una lista vacía")
+            syms = sorted({
+                c["symbol"] for c in r.json().get("data") or []
+                if c.get("symbol", "").endswith("-USDT") and str(c.get("status", 1)) not in ("0", "25")
+            })
+            if syms:
+                return syms
+            log.warning("BingX devolvió una lista de contratos vacía")
         except Exception as e:
             log.warning("No pude leer los contratos de BingX (%s), reintento %d", e, attempt + 1)
-        await asyncio.sleep(5 * (attempt + 1))
+        await asyncio.sleep(10 * (attempt + 1))
+    raise RuntimeError("No se pudo obtener la lista de perpetuos de BingX")
+
+
+async def fetch_klines(client, symbol, limit, start_ms=None):
+    """Velas de 1m de BingX: lista [t, o, h, l, c, v] ordenada por tiempo, o None si falla."""
+    params = {"symbol": symbol, "interval": "1m", "limit": limit}
+    if start_ms:
+        params["startTime"] = start_ms
+    for attempt in range(3):
+        await rate_limit()
+        try:
+            r = await client.get(f"{BINGX_REST}/openApi/swap/v3/quote/klines", params=params, timeout=15)
+            if r.status_code == 429:
+                await asyncio.sleep(2 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            data = r.json().get("data") or []
+            if isinstance(data, dict):
+                data = [data]
+            return sorted(
+                ([int(d["time"]), float(d["open"]), float(d["high"]), float(d["low"]),
+                  float(d["close"]), float(d["volume"])] for d in data),
+                key=lambda x: x[0],
+            )
+        except Exception as e:
+            log.warning("klines %s falló: %s", symbol, e)
+            await asyncio.sleep(2 * (attempt + 1))
     return None
 
 
-def bingx_line(base):
-    """Línea para la alerta: enlace a BingX si existe el perpetuo, o aviso si no."""
-    if not BINGX_BASES:
-        return ""
-    if base in BINGX_BASES:
-        return "BingX: " + BINGX_URL.format(base=quote(base)) + "\n"
-    return "BingX: sin perpetuo para este par (no podrías abrir short ahí)\n"
+async def warm(client, symbol):
+    """Precarga el volumen de los últimos minutos para poder alertar desde el primer momento."""
+    candles = await fetch_klines(client, symbol, WINDOW + 2)
+    if not candles:
+        return
+    cutoff = int(time.time() // 60) * 60_000          # la vela en curso la lleva el WebSocket
+    st = STATE.get(symbol)
+    if st is None:
+        st = STATE[symbol] = Sym()
+    for t, o, h, l, c, v in candles:
+        if t < cutoff:
+            st.vols[t] = qvol(v, h, l, c)
+    st.avg_t = None
+    st.warm = True
 
 
+async def warm_group(client, group):
+    for s in group:
+        await warm(client, s)
+
+
+# ---------------------------------------------------------------- Telegram
 async def notify(client, text):
     async with SEND_LOCK:
         for _ in range(3):
             try:
                 r = await client.post(
-                    f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+                    f"{TELEGRAM_API}/bot{TELEGRAM_TOKEN}/sendMessage",
                     json={"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True},
                     timeout=10,
                 )
@@ -125,45 +277,6 @@ async def notify(client, text):
         await asyncio.sleep(0.3)
 
 
-def check(sym, k, vols, last, now):
-    """Devuelve (ratio, move, quote_volume) si la vela cerrada cumple las condiciones."""
-    o, c, qv = float(k["o"]), float(k["c"]), float(k["q"])
-    hist = vols.setdefault(sym, collections.deque(maxlen=WINDOW))
-    result = None
-    if len(hist) == WINDOW and o > 0:
-        avg = sum(hist) / WINDOW
-        move = (c - o) / o
-        ratio = qv / avg if avg > 0 else 0.0
-        if (
-            ratio >= VOL_RATIO
-            and move >= MIN_MOVE
-            and qv >= MIN_QUOTE_VOL
-            and now - last.get(sym, 0) > COOLDOWN
-        ):
-            last[sym] = now
-            result = (ratio, move, qv)
-    hist.append(qv)
-    return result
-
-
-async def fetch_candles(client, symbol, start_ms, limit):
-    """Velas de 1 minuto desde start_ms. Devuelve lista de velas de Binance o None."""
-    for attempt in range(3):
-        for host in BINANCE_HOSTS:
-            try:
-                r = await client.get(
-                    f"{host}/api/v3/klines",
-                    params={"symbol": symbol, "interval": "1m", "startTime": start_ms, "limit": limit},
-                    timeout=15,
-                )
-                if r.status_code == 200 and r.json():
-                    return r.json()
-            except Exception as e:
-                log.warning("klines %s falló en %s: %s", symbol, host, e)
-        await asyncio.sleep(5 * (attempt + 1))
-    return None
-
-
 def tally(h):
     rs = STATS.get(h) or []
     if not rs:
@@ -173,25 +286,44 @@ def tally(h):
     short_w = sum(-r - COST > 0 for r in rs) / n * 100
     mean = sum(rs) / n * 100
     return (
-        f"Acumulado {h}m (n={n}): long gana {long_w:.0f}% | "
+        f"Acumulado {h:g}m (n={n}): long gana {long_w:.0f}% | "
         f"short gana {short_w:.0f}% | movimiento medio {mean:+.2f}%"
     )
 
 
-async def follow_up(client, symbol, entry, alert_ms, h):
+def format_alert(sym, a):
+    base = sym[: -len(QUOTE) - 1]                         # BTC-USDT -> BTC
+    # La primera línea mantiene el formato "PAR/USDT (1m)" que lee evaluar_alertas.py
+    return (
+        f"{base}/{QUOTE} ({INTERVAL})\n"
+        f"Volumen: {a['ratio']:.1f}x el promedio\n"
+        f"Subida de la vela: {a['move'] * 100:.2f}%\n"
+        f"Volumen en {QUOTE}: {a['qv']:,.0f}\n"
+        f"Precio: {a['entry']:.8g}\n"
+        f"BingX: {BINGX_URL.format(base=base)}\n"
+        + ("Aviso temprano: la vela de 1m aún no ha cerrado.\n" if INTRABAR else "")
+        + "\nSolo es una alerta. Revisa el gráfico tú mismo."
+    )
+
+
+async def follow_up(client, sym, st, tr, alert_ts):
     """A los h minutos de la alerta: qué hizo el precio y qué habría ganado."""
+    h = tr["h"]
     try:
-        espera = alert_ms / 1000 + h * 60 + 3 - time.time()   # +3 s para que cierre la última vela
+        espera = alert_ts + h * 60 - time.time()
         if espera > 0:
             await asyncio.sleep(espera)
-        candles = await fetch_candles(client, symbol, alert_ms, h)
-        base = symbol[: -len(QUOTE)]
-        if not candles:
-            await notify(client, f"Seguimiento {h}m {base}/{QUOTE}: no pude leer los precios de Binance.")
-            return
-        close = float(candles[-1][4])
-        hi = max(float(c[2]) for c in candles)
-        lo = min(float(c[3]) for c in candles)
+        base = sym[: -len(QUOTE) - 1]
+        close = st.c
+        if time.time() - st.last_msg > STALE_SECONDS:     # sin datos en directo: preguntar a BingX
+            candles = await fetch_klines(client, sym, 2)
+            if candles:
+                close = candles[-1][4]
+            else:
+                await notify(client, f"Seguimiento {h:g}m {base}/{QUOTE}: no pude leer el precio de BingX.")
+                return
+        entry = tr["entry"]
+        hi, lo = max(tr["hi"], close), min(tr["lo"], close)
         r = close / entry - 1
         STATS[h].append(r)
 
@@ -200,7 +332,7 @@ async def follow_up(client, symbol, entry, alert_ms, h):
         verdict = lambda x: "GANA" if x > 0 else "PIERDE"
         await notify(
             client,
-            f"SEGUIMIENTO {h}m - {base}/{QUOTE}\n"
+            f"SEGUIMIENTO {h:g}m - {base}/{QUOTE}\n"
             f"Entrada: {entry:.8g} -> Ahora: {close:.8g} ({r * 100:+.2f}%)\n"
             f"Máximo: {(hi / entry - 1) * 100:+.2f}% | Mínimo: {(lo / entry - 1) * 100:+.2f}%\n"
             f"Long: {verdict(long_net)} ({long_net * 100:+.2f}% neto)\n"
@@ -209,73 +341,150 @@ async def follow_up(client, symbol, entry, alert_ms, h):
             f"{tally(h)}",
         )
     except Exception as e:
-        log.exception("Fallo en el seguimiento de %s a %dm: %s", symbol, h, e)
+        log.exception("Fallo en el seguimiento de %s a %sm: %s", sym, h, e)
+    finally:
+        if tr in st.trackers:
+            st.trackers.remove(tr)
 
 
-async def watch_group(group, client, vols, last):
-    streams = "/".join(f"{s.lower()}@kline_{INTERVAL}" for s in group)
-    url = BINANCE_WS + streams
+def on_alert(client, sym, a):
+    st = STATE[sym]
+    for h in FOLLOWUPS:
+        tr = {"h": h, "entry": a["entry"], "hi": a["entry"], "lo": a["entry"], "t0": a["t0"]}
+        st.trackers.append(tr)
+        spawn(follow_up(client, sym, st, tr, a["ts"]))
+    spawn(notify(client, format_alert(sym, a)))
+    log.info("ALERTA %s x%.1f +%.2f%% qv=%.0f", sym, a["ratio"], a["move"] * 100, a["qv"])
+
+
+# ---------------------------------------------------------------- WebSocket BingX
+def decode(raw):
+    """BingX envía los mensajes comprimidos en gzip (binario). Devuelve texto."""
+    if isinstance(raw, str):
+        return raw
+    for fn in (gzip.decompress, lambda b: zlib.decompress(b, -zlib.MAX_WBITS)):
+        try:
+            return fn(raw).decode("utf-8")
+        except Exception:
+            continue
+    return raw.decode("utf-8", "ignore")
+
+
+async def watch_group(group, client, idx=0):
     backoff = 5
+    await asyncio.sleep(idx * 1.5)                     # escalona las conexiones
     while True:
         try:
-            async with websockets.connect(url, ping_interval=20, max_size=2**22) as ws:
-                log.info("Conectado a %d pares", len(group))
-                backoff = 5
-                async for raw in ws:
-                    k = json.loads(raw).get("data", {}).get("k")
-                    if not k or not k.get("x"):   # solo velas cerradas
+            async with websockets.connect(
+                BINGX_WS, ping_interval=None, max_size=2**22, open_timeout=20
+            ) as ws:                                   # BingX usa su propio Ping/Pong, no el de websockets
+                log.info("Conectado a BingX WS (%d pares)", len(group))
+                for s in group:
+                    await ws.send(json.dumps({"id": uuid.uuid4().hex, "reqType": "sub", "dataType": f"{s}@kline_1m"}))
+                    await asyncio.sleep(0.02)
+                spawn(warm_group(client, group))       # rellena huecos tras (re)conectar
+                last_k = time.time()
+                first_logged = False
+                errs = 0
+                while True:
+                    text = decode(await asyncio.wait_for(ws.recv(), timeout=45))
+                    if text == "Ping":
+                        await ws.send("Pong")
+                        if time.time() - last_k > 90:
+                            raise RuntimeError("conectado pero sin velas desde hace 90 s")
                         continue
-                    res = check(k["s"], k, vols, last, time.time())
-                    if res:
-                        ratio, move, qv = res
-                        base = k["s"][: -len(QUOTE)]
-                        entry = float(k["c"])
-                        alert_ms = int(k["T"]) + 1   # instante en que cerró la vela de la señal
-                        for h in FOLLOWUPS:
-                            spawn(follow_up(client, k["s"], entry, alert_ms, h))
-                        await notify(
-                            client,
-                            f"{base}/{QUOTE} ({INTERVAL})\n"
-                            f"Volumen: {ratio:.1f}x el promedio\n"
-                            f"Subida de la vela: {move * 100:.2f}%\n"
-                            f"Volumen en {QUOTE}: {qv:,.0f}\n"
-                            f"Precio: {entry:.8g}\n"
-                            f"{bingx_line(base)}"
-                            f"https://www.binance.com/en/trade/{base}_{QUOTE}\n\n"
-                            f"Solo es una alerta. Revisa el gráfico tú mismo.",
-                        )
+                    try:
+                        msg = json.loads(text)
+                    except ValueError:
+                        continue
+                    if "ping" in msg:                  # variante JSON del latido
+                        await ws.send(json.dumps({"pong": msg["ping"], "time": msg.get("time")}))
+                        continue
+                    dt = msg.get("dataType") or ""
+                    if "@kline" not in dt:
+                        if msg.get("code") not in (0, None) and errs < 5:
+                            errs += 1
+                            log.warning("BingX WS respondió: %.200s", text)
+                        continue
+                    if not first_logged:
+                        first_logged = True
+                        backoff = 5
+                        log.info("Primera vela recibida: %.250s", text)
+                    last_k = time.time()
+                    data = msg.get("data")
+                    if isinstance(data, dict):
+                        data = [data]
+                    sym = msg.get("s") or dt.split("@")[0]
+                    now = time.time()
+                    for k in data or []:
+                        a = process(sym, k, now)
+                        if a:
+                            on_alert(client, sym, a)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
-            log.warning("Conexión caída (%s). Reintento en %ds", e, backoff)
+            log.warning("Conexión caída (%s: %s). Reintento en %ds", type(e).__name__, e, backoff)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 120)
 
 
+async def watchdog(client):
+    """Avisa por Telegram si BingX deja de enviar datos, y registra la salud cada 5 minutos."""
+    down = False
+    ticks = 0
+    while True:
+        await asyncio.sleep(30)
+        ticks += 1
+        gap = time.time() - NET["last_msg"]
+        if gap > 120 and not down:
+            down = True
+            await notify(client, f"Sin datos de BingX desde hace {gap / 60:.0f} min. Reconectando.")
+        elif gap <= 120 and down:
+            down = False
+            await notify(client, "Datos de BingX restablecidos.")
+        if ticks % 10 == 0:
+            log.info("Salud: %d pares, %d con volumen precargado, %d velas recibidas, %d con formato raro",
+                     len(STATE), sum(1 for s in STATE.values() if s.warm), NET["msgs"], NET["bad"])
+
+
+async def refresh_symbols(client):
+    """Cada 30 min busca perpetuos nuevos en BingX (los listados recientes son los que más se disparan)."""
+    while True:
+        await asyncio.sleep(1800)
+        try:
+            syms = await fetch_symbols(client)
+        except Exception as e:
+            log.warning("No pude refrescar la lista de contratos: %s", e)
+            continue
+        new = [s for s in syms if s not in SUBSCRIBED]
+        if not new:
+            continue
+        SUBSCRIBED.update(new)
+        for i in range(0, len(new), STREAMS_PER_CONN):
+            spawn(watch_group(new[i:i + STREAMS_PER_CONN], client))
+        await notify(client, "Nuevos perpetuos en BingX, ya vigilados: " + ", ".join(s[: -len(QUOTE) - 1] for s in new[:20]))
+
+
 async def main():
-    global SEND_LOCK, BINGX_BASES
+    global SEND_LOCK, REST_LOCK
     SEND_LOCK = asyncio.Lock()
+    REST_LOCK = asyncio.Lock()
+    NET["last_msg"] = time.time()
     async with httpx.AsyncClient() as client:
         symbols = await fetch_symbols(client)
-        bingx_msg = ""
-        if QUOTE == "USDT":
-            BINGX_BASES = await fetch_bingx_bases(client)
-            if BINGX_BASES is None:
-                log.warning("Sin lista de BingX: escaneo todos los pares y sin enlace a BingX")
-                bingx_msg = " (No pude leer la lista de BingX: escaneo todos los pares.)"
-            elif ONLY_BINGX:
-                total = len(symbols)
-                fuera = [s for s in symbols if s[: -len(QUOTE)] not in BINGX_BASES]
-                symbols = [s for s in symbols if s[: -len(QUOTE)] in BINGX_BASES]
-                log.info("Sin perpetuo en BingX (excluidos): %s", ", ".join(fuera))
-                bingx_msg = f" Solo pares con perpetuo USDT en BingX: {len(symbols)} de {total}."
-        log.info("Escaneando %d pares %s", len(symbols), QUOTE)
-        seg = " y ".join(f"{h}m" for h in FOLLOWUPS)
+        SUBSCRIBED.update(symbols)
+        log.info("Escaneando %d perpetuos %s de BingX", len(symbols), QUOTE)
+        seg = " y ".join(f"{h:g}m" for h in FOLLOWUPS)
+        modo = "aviso dentro de la vela" if INTRABAR else "aviso al cerrar la vela"
         await notify(
             client,
-            f"Bot iniciado: escaneando {len(symbols)} pares {QUOTE} en {INTERVAL}.{bingx_msg} Seguimiento a {seg}.",
+            f"Bot iniciado: escaneando {len(symbols)} perpetuos {QUOTE} de BingX en tiempo real "
+            f"({modo}). Seguimiento a {seg}.",
         )
         groups = [symbols[i:i + STREAMS_PER_CONN] for i in range(0, len(symbols), STREAMS_PER_CONN)]
-        vols, last = {}, {}
-        await asyncio.gather(*(watch_group(g, client, vols, last) for g in groups))
+        spawn(watchdog(client))
+        spawn(refresh_symbols(client))
+        await asyncio.gather(*(watch_group(g, client, i) for i, g in enumerate(groups)))
 
 
 if __name__ == "__main__":
