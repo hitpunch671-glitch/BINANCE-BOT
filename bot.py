@@ -6,13 +6,18 @@ Todos los datos vienen de BingX (el exchange donde operas):
   - WebSocket público de futuros: velas de 1 minuto en tiempo real (push, sin polling).
   - REST público: lista de contratos y precarga de volumen al arrancar.
 
-Aviso temprano (INTRABAR=1, por defecto): la alerta salta DENTRO de la vela en cuanto el
-volumen y la subida ya cumplen las condiciones, sin esperar a que cierre el minuto.
+Velocidad (v3):
+  - Aviso dentro de la vela (INTRABAR=1): salta en cuanto se cumplen las condiciones.
+  - Ventana móvil de 60 s (ROLLING=1): detecta también pumps que cruzan el cambio de minuto.
+  - Las alertas salen por una cola propia, sin esperar a seguimientos ni mensajes de estado.
+  - Conexión con Telegram siempre caliente (keep-alive) y reintento inmediato si falla el envío.
+  - El log muestra cuántos ms pasan desde que llega la vela hasta que Telegram confirma.
 
 A los 15 y 60 min de cada alerta te manda un seguimiento: qué hizo el precio y si un long
 o un short habría ganado (descontando comisiones/slippage), con un acumulado.
 """
 import asyncio
+import collections
 import gzip
 import json
 import logging
@@ -36,6 +41,8 @@ MIN_QUOTE_VOL = float(os.environ.get("MIN_QUOTE_VOL", "50000"))  # volumen míni
 COOLDOWN = int(os.environ.get("COOLDOWN", "900"))         # segundos entre alertas por par
 STREAMS_PER_CONN = int(os.environ.get("STREAMS_PER_CONN", "100"))
 INTRABAR = os.environ.get("INTRABAR", "1") == "1"         # 1 = avisar dentro de la vela; 0 = al cerrar
+ROLLING = os.environ.get("ROLLING", "1") == "1"           # 1 = además, ventana móvil de 60 s (solo con INTRABAR=1)
+ROLL_SECONDS = 60
 
 # Seguimiento posterior a cada alerta
 FOLLOWUPS = sorted({float(x) for x in os.environ.get("FOLLOWUPS", "15,60").split(",") if x.strip()})  # minutos
@@ -50,8 +57,9 @@ STALE_SECONDS = 120                                       # sin datos WS de un p
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
 
-SEND_LOCK = None                         # se crean en main()
-REST_LOCK = None
+REST_LOCK = None                         # se crean en main()
+ALERT_Q = None                           # cola de alertas (prioridad máxima, su propio emisor)
+INFO_Q = None                            # cola de seguimientos y mensajes de estado
 _rest_next = 0.0
 STATS = {h: [] for h in FOLLOWUPS}       # retornos de cada seguimiento, para el acumulado
 NET = {"msgs": 0, "last_msg": 0.0, "bad": 0}   # salud de la conexión
@@ -71,9 +79,10 @@ def spawn(coro):
 class Sym:
     """Velas de 1m de un perpetuo. `vols` guarda el volumen en USDT de las velas CERRADAS por
     minuto (clave = inicio de la vela, ms); un minuto sin dato cuenta como 0, así el promedio
-    siempre son los últimos WINDOW minutos reales."""
+    siempre son los últimos WINDOW minutos reales. `ticks` es la ventana móvil de los últimos
+    60 s: (instante, precio, volumen USDT que entró con esa actualización)."""
     __slots__ = ("vols", "cur_t", "o", "h", "l", "c", "v", "avg_t", "avg",
-                 "first_t", "warm", "trackers", "last_msg")
+                 "first_t", "warm", "trackers", "last_msg", "ticks", "rq")
 
     def __init__(self):
         self.vols = {}
@@ -85,6 +94,8 @@ class Sym:
         self.warm = False        # ¿precargado con REST?
         self.trackers = []       # seguimientos abiertos (precio máx/mín desde la alerta)
         self.last_msg = 0.0
+        self.ticks = collections.deque()
+        self.rq = 0.0            # volumen USDT acumulado en la ventana móvil
 
 
 def qvol(v, h, l, c):
@@ -105,7 +116,7 @@ def is_ready(st, t):
 
 
 def check_signal(sym, st, t, o, c, qv, now):
-    """Devuelve (ratio, move, qv) si la vela cumple las condiciones (baratas primero)."""
+    """Devuelve (ratio, move, qv) si se cumplen las condiciones (baratas primero)."""
     if o <= 0 or qv < MIN_QUOTE_VOL:
         return None
     move = (c - o) / o
@@ -143,8 +154,8 @@ def process(sym, k, now):
     NET["msgs"] += 1
     NET["last_msg"] = now
 
-    result = None
     closed = None
+    dq = 0.0                                  # volumen USDT nuevo desde la última actualización
     if st.cur_t is None:
         st.first_t = t
     elif t < st.cur_t:
@@ -155,6 +166,19 @@ def process(sym, k, now):
         old = t - (WINDOW + 5) * 60_000
         for key in [x for x in st.vols if x < old]:
             del st.vols[key]
+        dq = v * c
+    else:
+        dq = max(v - st.v, 0.0) * c
+
+    # ventana móvil de 60 s (precio y volumen), independiente del reloj de las velas
+    ticks = st.ticks
+    ticks.append((now, c, dq))
+    st.rq += dq
+    cut = now - ROLL_SECONDS
+    while ticks[0][0] < cut:
+        st.rq -= ticks.popleft()[2]
+    if st.rq < 0:
+        st.rq = 0.0
 
     for tr in st.trackers:                    # máx/mín desde la alerta
         newer = t > tr["t0"]
@@ -163,15 +187,19 @@ def process(sym, k, now):
 
     st.cur_t, st.o, st.h, st.l, st.c, st.v = t, o, h, l, c, v
 
+    kind = "vela"
     if INTRABAR:
         res = check_signal(sym, st, t, o, c, qvol(v, h, l, c), now)
+        if res is None and ROLLING:
+            res = check_signal(sym, st, t, ticks[0][1], c, st.rq, now)
+            kind = "60s"
     elif closed:
         res = check_signal(sym, st, closed[0], closed[1], closed[2], closed[3], now)
     else:
         res = None
     if res:
-        result = {"ratio": res[0], "move": res[1], "qv": res[2], "entry": c, "t0": t, "ts": now}
-    return result
+        return {"ratio": res[0], "move": res[1], "qv": res[2], "entry": c, "t0": t, "ts": now, "kind": kind}
+    return None
 
 
 # ---------------------------------------------------------------- BingX REST
@@ -255,26 +283,62 @@ async def warm_group(client, group):
 
 
 # ---------------------------------------------------------------- Telegram
-async def notify(client, text):
-    async with SEND_LOCK:
-        for _ in range(3):
-            try:
-                r = await client.post(
-                    f"{TELEGRAM_API}/bot{TELEGRAM_TOKEN}/sendMessage",
-                    json={"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True},
-                    timeout=10,
-                )
-                if r.status_code == 429:   # Telegram pide esperar
-                    wait = r.json().get("parameters", {}).get("retry_after", 5)
-                    log.warning("Telegram limita envíos, espero %ss", wait)
-                    await asyncio.sleep(wait + 1)
-                    continue
-                r.raise_for_status()
-                break
-            except Exception as e:
-                log.error("Error enviando a Telegram: %s", e)
-                break
-        await asyncio.sleep(0.3)
+def notify(text, alert_ts=None):
+    """Encola un mensaje (no bloquea). Las alertas (alert_ts) van por su propia cola y emisor."""
+    if alert_ts is not None:
+        ALERT_Q.put_nowait((text, alert_ts))
+    else:
+        INFO_Q.put_nowait((text, None))
+
+
+async def post_telegram(tg, text):
+    """Envía un mensaje; reintenta ante errores de red o límite de Telegram."""
+    for attempt in range(4):
+        try:
+            r = await tg.post(
+                f"{TELEGRAM_API}/bot{TELEGRAM_TOKEN}/sendMessage",
+                json={"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True},
+            )
+            if r.status_code == 429:   # Telegram pide esperar
+                wait = r.json().get("parameters", {}).get("retry_after", 5)
+                log.warning("Telegram limita envíos, espero %ss", wait)
+                await asyncio.sleep(wait + 1)
+                continue
+            if 400 <= r.status_code < 500:
+                log.error("Telegram rechazó el mensaje (%s): %.200s", r.status_code, r.text)
+                return False
+            r.raise_for_status()
+            return True
+        except Exception as e:
+            log.error("Error enviando a Telegram (intento %d): %s", attempt + 1, e)
+            await asyncio.sleep(0.2 * (attempt + 1))
+    return False
+
+
+async def sender(tg, queue, gap):
+    """Un emisor por cola: las alertas nunca esperan detrás de seguimientos ni mensajes de estado."""
+    last = 0.0
+    while True:
+        text, alert_ts = await queue.get()
+        wait = last + gap - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        t_send = time.time()
+        ok = await post_telegram(tg, text)
+        last = time.monotonic()
+        if alert_ts is not None:
+            log.info("Alerta %s en Telegram: %.0f ms desde que llegó la vela de BingX (envío %.0f ms)",
+                     "entregada" if ok else "FALLIDA", (time.time() - alert_ts) * 1000, (time.time() - t_send) * 1000)
+
+
+async def tg_keepalive(tg):
+    """Mantiene abierta la conexión TLS con Telegram para que la alerta no pague el handshake."""
+    while True:
+        try:
+            await tg.get(f"{TELEGRAM_API}/bot{TELEGRAM_TOKEN}/getMe")
+        except Exception as e:
+            log.debug("keepalive Telegram: %s", e)
+        await asyncio.sleep(25)
 
 
 def tally(h):
@@ -293,11 +357,12 @@ def tally(h):
 
 def format_alert(sym, a):
     base = sym[: -len(QUOTE) - 1]                         # BTC-USDT -> BTC
+    ventana = "de la vela" if a["kind"] == "vela" else "en los últimos 60 s"
     # La primera línea mantiene el formato "PAR/USDT (1m)" que lee evaluar_alertas.py
     return (
         f"{base}/{QUOTE} ({INTERVAL})\n"
         f"Volumen: {a['ratio']:.1f}x el promedio\n"
-        f"Subida de la vela: {a['move'] * 100:.2f}%\n"
+        f"Subida {ventana}: {a['move'] * 100:.2f}%\n"
         f"Volumen en {QUOTE}: {a['qv']:,.0f}\n"
         f"Precio: {a['entry']:.8g}\n"
         f"BingX: {BINGX_URL.format(base=base)}\n"
@@ -320,7 +385,7 @@ async def follow_up(client, sym, st, tr, alert_ts):
             if candles:
                 close = candles[-1][4]
             else:
-                await notify(client, f"Seguimiento {h:g}m {base}/{QUOTE}: no pude leer el precio de BingX.")
+                notify(f"Seguimiento {h:g}m {base}/{QUOTE}: no pude leer el precio de BingX.")
                 return
         entry = tr["entry"]
         hi, lo = max(tr["hi"], close), min(tr["lo"], close)
@@ -330,8 +395,7 @@ async def follow_up(client, sym, st, tr, alert_ts):
         long_net = r - COST
         short_net = -r - COST
         verdict = lambda x: "GANA" if x > 0 else "PIERDE"
-        await notify(
-            client,
+        notify(
             f"SEGUIMIENTO {h:g}m - {base}/{QUOTE}\n"
             f"Entrada: {entry:.8g} -> Ahora: {close:.8g} ({r * 100:+.2f}%)\n"
             f"Máximo: {(hi / entry - 1) * 100:+.2f}% | Mínimo: {(lo / entry - 1) * 100:+.2f}%\n"
@@ -348,31 +412,31 @@ async def follow_up(client, sym, st, tr, alert_ts):
 
 
 def on_alert(client, sym, a):
+    notify(format_alert(sym, a), alert_ts=a["ts"])        # primero: lo único que corre prisa
     st = STATE[sym]
     for h in FOLLOWUPS:
         tr = {"h": h, "entry": a["entry"], "hi": a["entry"], "lo": a["entry"], "t0": a["t0"]}
         st.trackers.append(tr)
         spawn(follow_up(client, sym, st, tr, a["ts"]))
-    spawn(notify(client, format_alert(sym, a)))
-    log.info("ALERTA %s x%.1f +%.2f%% qv=%.0f", sym, a["ratio"], a["move"] * 100, a["qv"])
+    log.info("ALERTA %s [%s] x%.1f +%.2f%% qv=%.0f", sym, a["kind"], a["ratio"], a["move"] * 100, a["qv"])
 
 
 # ---------------------------------------------------------------- WebSocket BingX
-def decode(raw):
-    """BingX envía los mensajes comprimidos en gzip (binario). Devuelve texto."""
+def unpack(raw):
+    """BingX envía los mensajes comprimidos en gzip (binario). Devuelve bytes o texto."""
     if isinstance(raw, str):
         return raw
     for fn in (gzip.decompress, lambda b: zlib.decompress(b, -zlib.MAX_WBITS)):
         try:
-            return fn(raw).decode("utf-8")
+            return fn(raw)
         except Exception:
             continue
-    return raw.decode("utf-8", "ignore")
+    return raw
 
 
 async def watch_group(group, client, idx=0):
-    backoff = 5
-    await asyncio.sleep(idx * 1.5)                     # escalona las conexiones
+    backoff = 1                                        # reconectar rápido; sube si sigue fallando
+    await asyncio.sleep(idx * 0.5)                     # escalona las conexiones
     while True:
         try:
             async with websockets.connect(
@@ -387,14 +451,14 @@ async def watch_group(group, client, idx=0):
                 first_logged = False
                 errs = 0
                 while True:
-                    text = decode(await asyncio.wait_for(ws.recv(), timeout=45))
-                    if text == "Ping":
+                    data = unpack(await asyncio.wait_for(ws.recv(), timeout=45))
+                    if data == b"Ping" or data == "Ping":
                         await ws.send("Pong")
                         if time.time() - last_k > 90:
                             raise RuntimeError("conectado pero sin velas desde hace 90 s")
                         continue
                     try:
-                        msg = json.loads(text)
+                        msg = json.loads(data)
                     except ValueError:
                         continue
                     if "ping" in msg:                  # variante JSON del latido
@@ -404,19 +468,19 @@ async def watch_group(group, client, idx=0):
                     if "@kline" not in dt:
                         if msg.get("code") not in (0, None) and errs < 5:
                             errs += 1
-                            log.warning("BingX WS respondió: %.200s", text)
+                            log.warning("BingX WS respondió: %.200s", data)
                         continue
                     if not first_logged:
                         first_logged = True
-                        backoff = 5
-                        log.info("Primera vela recibida: %.250s", text)
+                        backoff = 1
+                        log.info("Primera vela recibida: %.250s", data)
                     last_k = time.time()
-                    data = msg.get("data")
-                    if isinstance(data, dict):
-                        data = [data]
+                    kl = msg.get("data")
+                    if isinstance(kl, dict):
+                        kl = [kl]
                     sym = msg.get("s") or dt.split("@")[0]
                     now = time.time()
-                    for k in data or []:
+                    for k in kl or []:
                         a = process(sym, k, now)
                         if a:
                             on_alert(client, sym, a)
@@ -425,26 +489,28 @@ async def watch_group(group, client, idx=0):
         except Exception as e:
             log.warning("Conexión caída (%s: %s). Reintento en %ds", type(e).__name__, e, backoff)
             await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 120)
+            backoff = min(backoff * 2, 60)
 
 
-async def watchdog(client):
+async def watchdog():
     """Avisa por Telegram si BingX deja de enviar datos, y registra la salud cada 5 minutos."""
     down = False
     ticks = 0
+    prev = 0
     while True:
         await asyncio.sleep(30)
         ticks += 1
         gap = time.time() - NET["last_msg"]
         if gap > 120 and not down:
             down = True
-            await notify(client, f"Sin datos de BingX desde hace {gap / 60:.0f} min. Reconectando.")
+            notify(f"Sin datos de BingX desde hace {gap / 60:.0f} min. Reconectando.")
         elif gap <= 120 and down:
             down = False
-            await notify(client, "Datos de BingX restablecidos.")
+            notify("Datos de BingX restablecidos.")
         if ticks % 10 == 0:
-            log.info("Salud: %d pares, %d con volumen precargado, %d velas recibidas, %d con formato raro",
-                     len(STATE), sum(1 for s in STATE.values() if s.warm), NET["msgs"], NET["bad"])
+            log.info("Salud: %d pares, %d con volumen precargado, %.0f velas/s, %d con formato raro",
+                     len(STATE), sum(1 for s in STATE.values() if s.warm), (NET["msgs"] - prev) / 300, NET["bad"])
+            prev = NET["msgs"]
 
 
 async def refresh_symbols(client):
@@ -462,27 +528,35 @@ async def refresh_symbols(client):
         SUBSCRIBED.update(new)
         for i in range(0, len(new), STREAMS_PER_CONN):
             spawn(watch_group(new[i:i + STREAMS_PER_CONN], client))
-        await notify(client, "Nuevos perpetuos en BingX, ya vigilados: " + ", ".join(s[: -len(QUOTE) - 1] for s in new[:20]))
+        notify("Nuevos perpetuos en BingX, ya vigilados: " + ", ".join(s[: -len(QUOTE) - 1] for s in new[:20]))
 
 
 async def main():
-    global SEND_LOCK, REST_LOCK
-    SEND_LOCK = asyncio.Lock()
+    global REST_LOCK, ALERT_Q, INFO_Q
     REST_LOCK = asyncio.Lock()
+    ALERT_Q = asyncio.Queue()
+    INFO_Q = asyncio.Queue()
     NET["last_msg"] = time.time()
-    async with httpx.AsyncClient() as client:
+    # Telegram: cliente propio con la conexión abierta mucho más de los 5 s por defecto de httpx
+    tg_limits = httpx.Limits(max_keepalive_connections=4, keepalive_expiry=120)
+    tg_timeout = httpx.Timeout(6.0, connect=4.0)
+    async with httpx.AsyncClient() as client, httpx.AsyncClient(limits=tg_limits, timeout=tg_timeout) as tg:
+        spawn(sender(tg, ALERT_Q, 0.05))
+        spawn(sender(tg, INFO_Q, 0.3))
+        spawn(tg_keepalive(tg))
         symbols = await fetch_symbols(client)
         SUBSCRIBED.update(symbols)
         log.info("Escaneando %d perpetuos %s de BingX", len(symbols), QUOTE)
         seg = " y ".join(f"{h:g}m" for h in FOLLOWUPS)
         modo = "aviso dentro de la vela" if INTRABAR else "aviso al cerrar la vela"
-        await notify(
-            client,
+        if INTRABAR and ROLLING:
+            modo += " + ventana móvil 60 s"
+        notify(
             f"Bot iniciado: escaneando {len(symbols)} perpetuos {QUOTE} de BingX en tiempo real "
-            f"({modo}). Seguimiento a {seg}.",
+            f"({modo}). Seguimiento a {seg}."
         )
         groups = [symbols[i:i + STREAMS_PER_CONN] for i in range(0, len(symbols), STREAMS_PER_CONN)]
-        spawn(watchdog(client))
+        spawn(watchdog())
         spawn(refresh_symbols(client))
         await asyncio.gather(*(watch_group(g, client, i) for i, g in enumerate(groups)))
 
